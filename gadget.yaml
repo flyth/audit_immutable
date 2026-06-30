@@ -1,0 +1,73 @@
+name: audit_immutable
+description: Audit which processes modify the host /usr, aggregated per container, binary and comm
+homepageURL: https://inspektor-gadget.io/
+documentationURL: https://www.inspektor-gadget.io/docs/latest/gadgets/audit_immutable
+sourceURL: https://github.com/inspektor-gadget/inspektor-gadget/tree/main/gadgets/audit_immutable
+datasources:
+  processes:
+    annotations:
+      cli.clear-screen-before: "true"
+      # Server-side logging (logs operator): emit one log record per process row
+      # instead of one array per snapshot, so each /usr-modifying process is an
+      # individually indexable audit event.
+      logs.array-handling: "elements"
+    fields:
+      mntns_id:
+        annotations:
+          description: Mount namespace inode id of the process (used for enrichment)
+          columns.hidden: "true"
+      exepath:
+        annotations:
+          description: Full executable path of the process modifying /usr
+          columns.width: "40"
+      comm:
+        annotations:
+          description: Short task name (comm) of the process
+          columns.width: "16"
+      example_path:
+        annotations:
+          description: First /usr path the process tried to modify (example)
+          columns.width: "40"
+      example_op:
+        annotations:
+          description: Kind of the first modification observed
+          value.one-of: "WRITE, CREATE, UNLINK, MKDIR, RMDIR, RENAME, SYMLINK, LINK, TRUNCATE, CHMOD, CHOWN"
+          columns.width: "8"
+      example_op_raw:
+        annotations:
+          description: Raw value of the first modification kind
+          columns.hidden: "true"
+      pid:
+        annotations:
+          description: An example pid that modified /usr
+          columns.width: "8"
+          columns.alignment: right
+      count:
+        annotations:
+          description: Total number of /usr modifications observed
+          columns.width: "8"
+          columns.alignment: right
+  modification:
+    fields:
+      proc.parent.tid:
+        annotations:
+          columns.hidden: "true"
+      op:
+        annotations:
+          description: Kind of /usr modification
+          value.one-of: "WRITE, CREATE, UNLINK, MKDIR, RMDIR, RENAME, SYMLINK, LINK, TRUNCATE, CHMOD, CHOWN"
+          columns.width: "8"
+      op_raw:
+        annotations:
+          description: Raw value of the modification kind
+          columns.hidden: "true"
+      path:
+        annotations:
+          description: The /usr path being modified
+          columns.width: "40"
+params:
+  ebpf:
+    debug:
+      key: debug
+      defaultValue: "false"
+      description: "Debug mode: emit a realtime event per /usr modification (datasource 'modification') instead of the aggregated metrics table (datasource 'processes')"

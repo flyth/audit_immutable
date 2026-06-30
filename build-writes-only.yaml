@@ -1,0 +1,3 @@
+ebpfsource: program-writes-only.bpf.c
+metadata: gadget.yaml
+cflags: -Werror
