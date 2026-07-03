@@ -13,11 +13,21 @@ The `debug` param selects the output:
 
 - **metrics mode** (default): results are aggregated into a table (the
   `processes` datasource, a map iterator). Each row is keyed by
-  `(mount namespace, executable path, comm)`; the first `/usr` path a process
-  touches is kept as an example and a counter records how many modifications it
-  attempted.
+  `(mount namespace, executable path, comm, host)`; a counter records how many
+  modifications the process attempted, alongside an example pid and the kind of
+  the first modification. (The per-write path is only emitted in debug mode.)
 - **debug mode** (`--debug`): one realtime event is emitted per `/usr`
-  modification (the `modification` datasource), trace-style.
+  modification (the `modification` datasource), trace-style. Each event carries
+  both `path` (the writer's mount-namespace view) and `host_path` (the canonical
+  host `/usr` path).
+
+The `scope` param filters which modifications are reported by **write target**
+(`host` reflects what was modified, not where the process runs):
+
+- `both` (default) -- every `/usr` modification;
+- `host` -- only writes to the host `/usr` (`host=true`), whether the writer is a
+  host process or a container writing a bind-mounted host `/usr`;
+- `guest` -- only writes to a container's own `/usr` (`host=false`).
 
 It watches:
 
@@ -26,6 +36,68 @@ It watches:
   read-only `/usr`, and it covers writes, creates and truncate-via-open.
 - unlink / mkdir / rmdir / symlink / hardlink / rename / truncate / chmod /
   chown into `/usr` (via the `security_path_*` LSM hooks)
+
+Both datasources carry a `host` column: it is `true` when the modification
+targets the host's `/usr`, and `false` for a container's own `/usr`.
+
+### Catching the host `/usr` wherever it is mounted
+
+The paths the gadget resolves are relative to the writing process's own mount
+namespace, so a container that bind-mounts the host `/usr` at, say, `/host/usr`
+writes to `/host/usr/...` -- a different string from `/usr`. To catch those, the
+gadget matches the host `/usr` directory's **inode + device** `(i_ino, s_dev)` up
+each modified file's parent chain. Bind mounts share the same inode objects, so
+this identifies the host `/usr` regardless of where -- or whether -- it is
+bind-mounted, and also catches `/bin`, `/lib`, `/sbin` writes that are symlinks
+into `/usr`. A container's own `/usr` has a different inode/device, so it stays
+`host=false`.
+
+Such an off-mountpoint write reports **both** paths in debug mode: `path` is the
+view from the writing process's mount namespace (e.g. `/host/usr/a`), and
+`host_path` is the canonical host path (`/usr/a`) -- the same regardless of where
+the host `/usr` was mounted. `host_path` is empty when `host` is false.
+
+There are two ways to give the gadget that anchor:
+
+**1. Param mode (exact) -- pass the anchor + `--host`:**
+
+```bash
+sudo ig run ghcr.io/your-org/audit_immutable:latest --host \
+  --host-usr-ino="$(stat -Lc '%i' /usr)" \
+  --host-usr-dev="$(D=$(stat -Lc '%d' /usr); echo $(( (((D>>8)&0xfff)<<20) | ((D&0xff)|((D>>12)&0xfffff00)) )))"
+```
+
+Both values are plain `stat` + shell arithmetic (no python): the inode is
+`stat`'s `%i`, and the device is the kernel-internal `MKDEV(major,minor) =
+(major<<20)|minor`, decoded from `stat`'s glibc `st_dev` (`%d`). Compute the
+anchor **at each start** -- the device number is not stable across reboots
+(btrfs/overlay/LVM reassign it), so never persist a baked value. The
+`make run` / `make run-debug` targets recompute it for you.
+
+**2. Heuristic mode (zero-config) -- self-seed from reads:**
+
+```bash
+sudo ig run ghcr.io/your-org/audit_immutable:latest   # no anchor, no --host
+```
+
+When no anchor param is set, the gadget learns the host `/usr` `(i_ino, s_dev)`
+from ordinary reads (every binary/library load under `/usr`) by a host process,
+identified as a process whose mount namespace is **not** one of the containers
+IG tracks, on a real (non-`overlay`) filesystem. Seeding happens within the
+first moments of activity and re-learns on every start, so it is reboot-proof.
+
+> **Caveat: do not use `--host` with heuristic mode.** The self-seeding reads
+> IG's container mount-namespace map, which IG only populates in non-`--host`
+> mode. Under `--host` that map is empty, so the "not a container" check can no
+> longer exclude containers and may seed from the wrong `/usr`. Heuristic mode
+> therefore runs *without* `--host` and audits the host plus all containers
+> system-wide (IG's `-c` container filtering does not apply in this mode).
+
+Until an anchor exists (no param, and heuristic not yet seeded), `host` falls
+back to a filesystem-type heuristic: a container's root `/usr` is an `overlay`
+mount, the host's is a real filesystem. (Fallback ceilings: a container on a
+non-overlay storage driver reads `host=true`, and a host whose root is itself
+`overlay` reads `host=false`.)
 
 ## Requirements
 
@@ -121,11 +193,18 @@ Two GitHub workflows are included:
 
 - `.github/workflows/ci.yml`: on pull requests and pushes, builds the gadget and
   runs the smoke test.
-- `.github/workflows/release.yml`: on push to `main` (tag `latest`) and on
-  `v*` tags (tag `<version>` and `latest`), builds and pushes the image to
-  `ghcr.io/<owner>/<repo>` using the repository's `GITHUB_TOKEN`. The image name
-  is derived from the GitHub repository name, so renaming the repo renames the
-  published image automatically.
+- `.github/workflows/release.yml`: on every `push`, builds and pushes the image
+  to `ghcr.io/<owner>/<repo>` using the repository's `GITHUB_TOKEN`, tagged by ref:
+  - a `v*` tag publishes `<version>` and moves `latest`;
+  - `main` publishes `latest`;
+  - **any other branch publishes a single branch-named tag** (e.g. pushing
+    `feature/foo` publishes `ghcr.io/<owner>/<repo>:feature-foo`, sanitized to a
+    valid OCI tag), with no `latest` move -- so you can push a branch and then
+    `ig run ghcr.io/<owner>/<repo>:feature-foo` (plus its `-writes-only` variant).
+
+  The image name is derived from the GitHub repository name, so renaming the repo
+  renames the published image automatically. A per-ref `concurrency` group cancels
+  superseded builds so rapid pushes don't race on the same tag.
 
 ### First release to ghcr.io
 
@@ -136,8 +215,8 @@ workflow handles this automatically by retrying the push.
 
 After the first successful release, the new package is **private** by default.
 To let others `ig run` it without credentials, open the package on GitHub
-(`https://github.com/users/<owner>/packages/container/<repo>/settings`),
-set its visibility to **Public**, and connect it to this repository.
+(`https://github.com/users/<owner>/packages/container/<repo>/settings`) and set
+its visibility to **Public**.
 
 ## License
 

@@ -24,10 +24,6 @@ datasources:
         annotations:
           description: Short task name (comm) of the process
           columns.width: "16"
-      example_path:
-        annotations:
-          description: First /usr path the process tried to modify (example)
-          columns.width: "40"
       example_op:
         annotations:
           description: Kind of the first modification observed
@@ -37,6 +33,10 @@ datasources:
         annotations:
           description: Raw value of the first modification kind
           columns.hidden: "true"
+      host:
+        annotations:
+          description: Whether the modified path is on the host's /usr filesystem (vs a container's own /usr)
+          columns.width: "5"
       pid:
         annotations:
           description: An example pid that modified /usr
@@ -61,9 +61,17 @@ datasources:
         annotations:
           description: Raw value of the modification kind
           columns.hidden: "true"
+      host:
+        annotations:
+          description: Whether the modified path is on the host's /usr filesystem (vs a container's own /usr)
+          columns.width: "5"
       path:
         annotations:
-          description: The /usr path being modified
+          description: The path being modified, as resolved in the writing process's mount namespace (e.g. /host/usr/a for a bind-mounted host /usr)
+          columns.width: "40"
+      host_path:
+        annotations:
+          description: The canonical host /usr path (e.g. /usr/a); empty when host is false
           columns.width: "40"
 params:
   ebpf:
@@ -71,3 +79,19 @@ params:
       key: debug
       defaultValue: "false"
       description: "Debug mode: emit a realtime event per /usr modification (datasource 'modification') instead of the aggregated metrics table (datasource 'processes')"
+    host_usr_ino:
+      key: host-usr-ino
+      defaultValue: "0"
+      description: "Inode number of the host's /usr directory (e.g. `stat -Lc %i /usr`). With host-usr-dev, catches writes to the host /usr wherever it is mounted (even bind-mounted into a container at another path) and flags them host=true. 0 disables anchor matching and falls back to a filesystem-type heuristic."
+    host_usr_dev:
+      key: host-usr-dev
+      defaultValue: "0"
+      description: "Kernel-encoded device number of the filesystem holding the host's /usr, paired with host-usr-ino to identify the host /usr unambiguously. The Makefile run targets compute this."
+    scope:
+      key: scope
+      defaultValue: "both"
+      description: "Which modifications to report by target: 'both' (default), 'host' (only host /usr writes, host=true) or 'guest' (only a container's own /usr writes, host=false)."
+      possibleValues:
+        - both
+        - host
+        - guest

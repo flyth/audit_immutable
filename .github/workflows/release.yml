@@ -2,12 +2,17 @@ name: Release
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
     tags: ['v*']
 
 permissions:
   contents: read
   packages: write
+
+# Don't let rapid pushes to the same branch/tag race on the same image tag.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   # Version of the ig CLI used to build the gadget. Bump to upgrade.
@@ -47,9 +52,16 @@ jobs:
           # repo automatically renames the published image.
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            # Version tag: publish <version> and move latest.
             tags="${GITHUB_REF#refs/tags/} latest"
-          else
+          elif [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
             tags="latest"
+          else
+            # Any other branch: publish a single branch-named tag (no latest), so
+            # you can `ig run <image>:<branch>`. Branch names are sanitized into a
+            # valid OCI tag (e.g. feature/foo -> feature-foo).
+            branch="${GITHUB_REF#refs/heads/}"
+            tags="$(printf '%s' "${branch}" | tr '/' '-' | tr -cd 'a-zA-Z0-9._-')"
           fi
           echo "image=${image}" >> "$GITHUB_OUTPUT"
           echo "tags=${tags}" >> "$GITHUB_OUTPUT"

@@ -7,9 +7,21 @@ IG    ?= ig
 IMAGE_REF    := $(IMAGE):$(TAG)
 IMAGE_REF_WO := $(IMAGE):$(TAG)-writes-only
 
+# Host /usr anchor for the param-mode run targets: inode + kernel-encoded device
+# of the local /usr. Passing these lets the gadget catch writes to this host's
+# /usr even when a container bind-mounts it at another path. Recomputed on every
+# run (the device number is not stable across reboots -- do not persist it).
+# Override to audit a different /usr.
+HOST_USR_INO ?= $(shell stat -Lc '%i' /usr)
+# Kernel-encoded device MKDEV(major,minor) = (major<<20)|minor, decoded from
+# stat's glibc st_dev (%d) in plain shell arithmetic -- no python, and works for
+# any filesystem type (btrfs/overlay/tmpfs have no /dev node to inspect).
+HOST_USR_DEV ?= $(shell D=`stat -Lc '%d' /usr`; echo $$(( (((D>>8)&0xfff)<<20) | ((D&0xff)|((D>>12)&0xfffff00)) )))
+ANCHOR       := --host --host-usr-ino=$(HOST_USR_INO) --host-usr-dev=$(HOST_USR_DEV)
+
 .PHONY: build build-writes-only build-all \
         push push-writes-only push-all \
-        run run-debug run-writes-only test clean
+        run run-debug run-heuristic run-writes-only test clean
 
 # --- build (needs docker for the ig builder container) ---
 
@@ -34,18 +46,28 @@ push-writes-only:
 push-all: push push-writes-only
 
 # --- run ---
+# Two ways to identify the host /usr:
+#   * param mode (run/run-debug/run-writes-only): exact, pass the /usr anchor and
+#     --host. Recomputes the anchor each run (device number is not reboot-stable).
+#   * heuristic mode (run-heuristic): zero-config, self-seeds the anchor from
+#     reads. Must NOT use --host (it needs IG's container map, populated only in
+#     non-host mode).
 
-# Metrics mode (aggregated table).
+# Metrics mode (aggregated table), param anchor.
 run:
+	sudo -E $(IG) run $(IMAGE_REF) $(ANCHOR)
+
+# Debug mode (one realtime event per /usr modification), param anchor.
+run-debug:
+	sudo -E $(IG) run $(IMAGE_REF) $(ANCHOR) --debug -o processes:none
+
+# Zero-config heuristic mode: no anchor, no --host (self-seeds from reads).
+run-heuristic:
 	sudo -E $(IG) run $(IMAGE_REF)
 
-# Debug mode (one realtime event per /usr modification).
-run-debug:
-	sudo -E $(IG) run $(IMAGE_REF) --debug -o processes:none
-
-# Writes-only image, metrics mode.
+# Writes-only image, metrics mode, param anchor.
 run-writes-only:
-	sudo -E $(IG) run $(IMAGE_REF_WO)
+	sudo -E $(IG) run $(IMAGE_REF_WO) $(ANCHOR)
 
 # Build both images then smoke-test each.
 test: build-all
